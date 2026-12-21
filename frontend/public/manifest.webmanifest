@@ -1,1 +1,1 @@
-{"name":"UTG Connect","short_name":"UTG Connect","start_url":"/","display":"standalone","background_color":"#f7f8f7","theme_color":"#075d50","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml"}]}
+{"name":"UTG Connect","short_name":"UTG Connect","start_url":"/","display":"standalone","background_color":"#FFFCF8","theme_color":"#F36B22","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png"}]}
