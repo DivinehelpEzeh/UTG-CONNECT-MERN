@@ -24,7 +24,10 @@ const admins = (process.env.ADMIN_EMAILS || '').toLowerCase().split(',').map(x=>
 if (!process.env.MONGODB_URI) throw new Error('MONGODB_URI is required');
 if (production && !process.env.WEB_ORIGIN) throw new Error('Set WEB_ORIGIN');
 if (production && !verifyRequired) throw new Error('Production requires email verification');
-if (verifyRequired && (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM)) throw new Error('Configure RESEND_API_KEY and EMAIL_FROM, or explicitly disable email verification for local development only');
+const emailProvider=(process.env.EMAIL_PROVIDER||'resend').toLowerCase();
+if(!['brevo','resend'].includes(emailProvider))throw new Error('EMAIL_PROVIDER must be brevo or resend');
+const emailConfigured=Boolean(process.env.EMAIL_FROM&&(emailProvider==='brevo'?process.env.BREVO_API_KEY:process.env.RESEND_API_KEY));
+if(verifyRequired&&!emailConfigured)throw new Error('Configure EMAIL_FROM and the API key for your email provider; email verification cannot be disabled in production');
 const hash = v => createHash('sha256').update(v).digest('hex');
 const token = () => randomBytes(32).toString('base64url');
 const id = z.string().regex(/^[0-9a-f]{24}$/i);
@@ -56,15 +59,51 @@ async function session(req,res,u){ if(req.cookies.utgc) await Session.deleteOne(
 async function requireUser(req,res,next){const v=req.cookies.utgc;if(!v)throw fail(401,'Please sign in.');const s=await Session.findOne({digest:hash(v),expiresAt:{$gt:new Date()}}).populate('user');if(!s?.user||s.user.status!=='active'||(verifyRequired&&!s.user.verifiedAt))throw fail(401,'Please sign in.');req.user=s.user;next();}
 async function admin(req,res,next){if(req.user.role!=='admin')throw fail(403,'Not permitted.');next();}
 async function publisher(req,res,next){if(!['admin','association'].includes(req.user.role))throw fail(403,'Only approved associations may publish.');next();}
-async function sendLink(u,purpose){const t=token();await AuthToken.deleteMany({user:u._id,purpose});await AuthToken.create({digest:hash(t),user:u._id,purpose,expiresAt:new Date(Date.now()+30*60000)});const url=origin+'/?'+(purpose==='verify'?'verify':'reset')+'='+t;const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.EMAIL_FROM,to:[u.email],subject:purpose==='verify'?'Verify your UTG Connect email':'Reset your UTG Connect password',text:'Open this link within 30 minutes: '+url+'\nIf you did not request this, ignore this message.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw fail(503,'Unable to send email right now. Please try again later.');}
+async function deliverEmail(to,subject,text){
+  if(!emailConfigured)throw fail(503,'Email service is not configured.');
+  let response;
+  try{
+    if(emailProvider==='brevo'){
+      response=await fetch('https://api.brevo.com/v3/smtp/email',{
+        method:'POST',
+        headers:{'api-key':process.env.BREVO_API_KEY,'Content-Type':'application/json',accept:'application/json'},
+        body:JSON.stringify({sender:{name:'UTG Connect',email:process.env.EMAIL_FROM},to:[{email:to}],subject,textContent:text}),
+        signal:AbortSignal.timeout(10000)
+      });
+    }else{
+      response=await fetch('https://api.resend.com/emails',{
+        method:'POST',
+        headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},
+        body:JSON.stringify({from:process.env.EMAIL_FROM,to:[to],subject,text}),
+        signal:AbortSignal.timeout(10000)
+      });
+    }
+  }catch{throw fail(503,'Unable to send email right now. Please try again later.');}
+  if(!response.ok){
+    console.error('Email delivery request failed:',emailProvider,response.status);
+    throw fail(503,'Unable to send email right now. Please try again later.');
+  }
+}
+async function sendLink(u,purpose){
+  const t=token();
+  await AuthToken.deleteMany({user:u._id,purpose});
+  await AuthToken.create({digest:hash(t),user:u._id,purpose,expiresAt:new Date(Date.now()+30*60000)});
+  const url=origin+'/?'+(purpose==='verify'?'verify':'reset')+'='+t;
+  await deliverEmail(u.email,purpose==='verify'?'Verify your UTG Connect email':'Reset your UTG Connect password','Open this link within 30 minutes: '+url+'\nIf you did not request this, ignore this message.');
+}
+
 a.get('/health',(_,res)=>res.status(mongoose.connection.readyState===1?200:503).json({ok:mongoose.connection.readyState===1}));
 a.get('/config',(_,res)=>res.json({schools:SCHOOL,categories:CATEGORY,payments:PAYMENT,verifyRequired,emailDomains,idDigits}));
 const codeDigest=(e,c)=>createHmac('sha256',OTP_SECRET).update(e+'|'+c).digest('hex');
-async function sendSignupCode(e,c){if(!verifyRequired)return;const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.EMAIL_FROM,to:[e],subject:'Your UTG Connect verification code',text:'Your verification code is '+c+'. It expires three minutes after it was issued. Do not share it with anyone.'}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw fail(503,'Unable to send your code. Try again shortly.');}
+async function sendSignupCode(e,c){
+  if(!verifyRequired)return;
+  await deliverEmail(e,'Your UTG Connect verification code','Your verification code is '+c+'. It expires three minutes after it was issued. Do not share it with anyone.');
+}
+
 a.post('/auth/send-code',authLimit,async(req,res)=>{const {email:e}=z.object({email}).parse(req.body);if(await User.exists({email:e}))throw fail(409,'An account already exists. Please sign in.');const existing=await SignupCode.findOne({email:e});if(existing&&Date.now()-existing.sentAt.getTime()<30000)throw fail(429,'Wait 30 seconds before requesting another code.');const c=verifyRequired?String(randomInt(0,1000000)).padStart(6,'0'):(process.env.DEV_EMAIL_CODE||'123456');const now=new Date();await SignupCode.findOneAndUpdate({email:e},{$set:{digest:codeDigest(e,c),attempts:0,sentAt:now,expiresAt:new Date(now.getTime()+180000)}},{upsert:true});try{await sendSignupCode(e,c);}catch(e2){await SignupCode.deleteOne({email:e,digest:codeDigest(e,c)});throw e2;}res.json({message:'Verification code sent.',expiresIn:180,expiresAt:new Date(now.getTime()+180000).toISOString()});});
 a.post('/auth/signup',authLimit,async(req,res)=>{const b=z.object({firstName:str(40),lastName:str(40),email,password,school:z.enum(SCHOOL),role:z.enum(['student','vendor','association']),code:z.string().regex(/^\d{6}$/,'Enter the six-digit code')}).parse(req.body);if(await User.exists({email:b.email}))throw fail(409,'An account already exists. Please sign in.');const c=await SignupCode.findOneAndUpdate({email:b.email,expiresAt:{$gt:new Date()},attempts:{$lt:5}},{$inc:{attempts:1}},{new:true});if(!c)throw fail(400,'Code expired or too many attempts. Request another code.');if(!timingSafeEqual(Buffer.from(c.digest,'hex'),Buffer.from(codeDigest(b.email,b.code),'hex')))throw fail(400,'Incorrect verification code.');const consumed=await SignupCode.deleteOne({_id:c._id,digest:c.digest,expiresAt:{$gt:new Date()}});if(!consumed.deletedCount)throw fail(400,'This code is no longer valid. Request another code.');const initials=(b.firstName[0]+b.lastName[0]).toLowerCase();const m=b.email.match(/^([a-z]{2})([0-9]+)@utg\.edu\.gm$/);const standard=!!m&&m[1]===initials&&idDigits.includes(m[2].length);const isAdmin=admins.includes(b.email)&&verifyRequired;const active=isAdmin||(standard&&b.role==='student');const u=await User.create({firstName:b.firstName,lastName:b.lastName,name:b.firstName+' '+b.lastName,email:b.email,passwordHash:await bcrypt.hash(b.password,12),school:b.school,role:isAdmin?'admin':b.role,verifiedAt:new Date(),status:active?'active':'pending'});if(!active)return res.status(201).json({pending:true,message:'Email verified. Your registration is awaiting administrator approval.'});await session(req,res,u);res.status(201).json({user:publicUser(u)});});
 a.post('/auth/login',authLimit,async(req,res)=>{const b=z.object({email,password:z.string().max(128)}).parse(req.body);const u=await User.findOne({email:b.email});if(!u||!(await bcrypt.compare(b.password,u.passwordHash)))throw fail(401,'Email or password is incorrect.');if(u.status==='pending')throw fail(403,'Your account is awaiting administrator approval.');if(u.status!=='active')throw fail(403,'Your account is not active. Contact the administrator.');if(verifyRequired&&!u.verifiedAt)throw fail(403,'Please verify your email before signing in.');await session(req,res,u);res.json({user:publicUser(u)});});
-a.post('/auth/forgot',authLimit,async(req,res)=>{const {email:e}=z.object({email}).parse(req.body);const u=await User.findOne({email:e});if(u&&process.env.RESEND_API_KEY)await sendLink(u,'reset');res.json({message:'If the account exists, a reset link has been sent.'});});
+a.post('/auth/forgot',authLimit,async(req,res)=>{const {email:e}=z.object({email}).parse(req.body);const u=await User.findOne({email:e});if(u&&emailConfigured)await sendLink(u,'reset');res.json({message:'If the account exists, a reset link has been sent.'});});
 a.post('/auth/reset',authLimit,async(req,res)=>{const b=z.object({token:z.string().min(40).max(100),password}).parse(req.body);const t=await AuthToken.findOneAndDelete({digest:hash(b.token),purpose:'reset',expiresAt:{$gt:new Date()}});if(!t)throw fail(400,'This reset link has expired or has already been used.');await User.findByIdAndUpdate(t.user,{passwordHash:await bcrypt.hash(b.password,12)});await Session.deleteMany({user:t.user});res.json({message:'Password updated. Please sign in.'});});
 a.post('/auth/logout',async(req,res)=>{if(req.cookies.utgc)await Session.deleteOne({digest:hash(req.cookies.utgc)});res.clearCookie('utgc',{...cookieOptions,maxAge:undefined});res.json({ok:true});});
 a.get('/me',requireUser,(req,res)=>res.json({user:publicUser(req.user)}));
